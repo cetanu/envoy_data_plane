@@ -10,7 +10,7 @@ import requests
 import structlog
 from grpc_tools import protoc
 
-ENVOY_VERSION = "1.39.0"
+ENVOY_VERSION = "1.40.2"
 
 structlog.configure()
 logger = structlog.get_logger()
@@ -27,7 +27,7 @@ class Package:
 
     @property
     def archive(self):
-        return Path(f"{self.target_root}.zip")
+        return Path(f"{self.name.replace(' ', '-')}.zip")
 
     @property
     def source_protobufs(self):
@@ -45,7 +45,7 @@ class Package:
 
     @property
     def target_exists(self) -> bool:
-        ret = self.target.exists()
+        ret = Path(f".{self.name.replace(' ', '-')}.complete").exists()
         if ret:
             logger.msg(f"{self.target} exists")
         else:
@@ -62,10 +62,11 @@ class Package:
         logger.msg(f"Extracting {self.name} archive")
         with zipfile.ZipFile(self.archive, "r") as zipref:
             protos = [
-                member for member in zipref.namelist() if member.endswith(".proto")
+                member for member in zipref.namelist()
+                if member.startswith(f"{self.source_protobufs}/")
+                and member.endswith(".proto")
             ]
             for file in protos:
-                logger.msg(f"Extracting {file}")
                 zipref.extract(member=file, path=".")
 
         logger.msg(f"Copying {self.source_protobufs} over the top of {self.target}")
@@ -74,6 +75,7 @@ class Package:
     def execute(self):
         self.download()
         self.extract()
+        Path(f".{self.name.replace(' ', '-')}.complete").touch()
 
 
 packages = {
@@ -156,8 +158,8 @@ def compile_all():
     envoy = Path("./envoy")
     envoy_api = Path("./envoy/api")
     envoy_api_v2 = Path("./envoy/api/v2")
-    output = Path("../src/envoy_data_plane")
-    output_pb2 = Path("../src/envoy_data_plane_pb2")
+    output = Path(__file__).resolve().parent / "src/envoy_data_plane"
+    output_pb2 = Path(__file__).resolve().parent / "src/envoy_data_plane_pb2"
     for outdir in [output, output_pb2]:
         if not outdir.exists():
             logger.msg(f"Creating output directory ({outdir})")
@@ -183,22 +185,24 @@ def compile_all():
     args += ["--python_betterproto2_opt=client_generation=sync_async_no_default"]
     args += ["--python_betterproto2_opt=server_generation=async"]
     args += ["--python_betterproto2_opt=pydantic_dataclasses"]
-    protoc.main((*args, *proto_files))
+    if protoc.main((*args, *proto_files)) != 0:
+        raise RuntimeError("Protobuf compilation failed")
 
 
 def main():
-    build_directory = Path("BUILD")
-    if not build_directory.exists():
-        logger.msg("Creating BUILD directory")
-        build_directory.mkdir()
+    build_directory = Path("BUILD") / ENVOY_VERSION
+    build_directory.mkdir(parents=True, exist_ok=True)
     os.chdir(build_directory)
 
     with ThreadPoolExecutor() as executor:
+        futures = []
         for pkg in packages:
             if not pkg.target_exists:
-                executor.submit(pkg.execute)
+                futures.append(executor.submit(pkg.execute))
             else:
                 logger.msg(f"{pkg.target} already exists, skipping download")
+        for future in futures:
+            future.result()
 
     compile_all()
 
